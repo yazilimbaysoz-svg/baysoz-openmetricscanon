@@ -1,0 +1,53 @@
+# Baysöz Labs <baysozlabs@proton.me> — Baysöz OpenMetrics Canon
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: zero-defect gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081
+        with:
+          enable-cache: true
+
+      - name: Install project and quality tools
+        run: |
+          uv venv
+          uv pip install -e .
+          uv pip install pytest ruff semgrep
+
+      - name: Run test suite
+        run: uv run pytest -q
+
+      - name: Ruff static analysis
+        run: uv run ruff check --select E,F,W,S,B .
+
+      - name: Semgrep security analysis
+        run: uv run semgrep --config p/default --error .
+
+      - name: CLI attribution smoke test
+        run: |
+          uv run baysoz-openmetricscanon --version | grep -F "Baysöz Labs <baysozlabs@proton.me>"
+          uv run baysoz-openmetricscanon --help | grep -F "Baysöz Labs <baysozlabs@proton.me>"
+
+      - name: Valid exposition gates
+        run: |
+          uv run baysoz-openmetricscanon check tests/fixtures/valid_om1.txt --profile openmetrics-1.0
+          uv run baysoz-openmetricscanon check tests/fixtures/valid_om2.txt --profile openmetrics-2.0

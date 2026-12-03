@@ -1,0 +1,8 @@
+# TYPE acme_requests counter
+# HELP acme_requests Adversarial exposition — Baysöz Labs <baysozlabs@proton.me>
+acme_requests_total{job="api",job="worker"} 1 1704067200123456789e9
+acme_requests_total{job="api"} 5 1700000000.123456789e9
+acme_requests_total{job="api"} 4 1699000000
+acme_created 1700000000
+bad\q 9
+# EOF

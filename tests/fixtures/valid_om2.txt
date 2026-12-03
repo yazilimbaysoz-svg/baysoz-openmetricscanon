@@ -1,0 +1,12 @@
+# TYPE acme_requests_seconds_total counter
+# UNIT acme_requests_seconds_total seconds
+# HELP acme_requests_seconds_total Total requests — Baysöz Labs <baysozlabs@proton.me>
+acme_requests_seconds_total{job="api"} 42 1700000000 st@1699999000 # {trace_id="9b2f"} 0.4 1700000000
+# TYPE acme_latency_seconds histogram
+# UNIT acme_latency_seconds seconds
+# HELP acme_latency_seconds Request latency — Baysöz Labs <baysozlabs@proton.me>
+acme_latency_seconds{path="/v1"} {count:2,sum:0.3,schema:0,zero_threshold:0.001,zero_count:0,positive_spans:[-2:2],positive_buckets:[1,1]} 1700000000
+# TYPE "acme.db.errors_total" counter
+# HELP "acme.db.errors_total" UTF-8 metric family — Baysöz Labs <baysozlabs@proton.me>
+{"acme.db.errors_total","service.name"="billing"} 3
+# EOF

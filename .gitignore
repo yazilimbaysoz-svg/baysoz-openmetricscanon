@@ -1,0 +1,15 @@
+# Baysöz Labs <baysozlabs@proton.me> — Baysöz OpenMetrics Canon
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.semgrep-cache/
+.coverage
+htmlcov/
+*.sarif
+.env
+.DS_Store

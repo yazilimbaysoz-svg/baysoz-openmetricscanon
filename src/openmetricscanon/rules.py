@@ -1,0 +1,854 @@
+# Baysöz Labs <baysozlabs@proton.me> — Baysöz OpenMetrics Canon
+"""Deterministic semantic rule engine for exposition conformance.
+
+Baysöz Labs <baysozlabs@proton.me>
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+
+from .lexer import LABEL_RE, METRIC_RE, SPECIAL_NUMBERS
+from .model import Composite, Exposition, Family, Finding, Sample
+from .parser import SUFFIXES, TYPE_SUFFIXES, family_of
+
+COMPOSITE_DIALECT = "openmetrics-2.0"
+
+
+class _Checker:
+    """Accumulates semantic findings for one exposition."""
+
+    def __init__(self, exposition: Exposition) -> None:
+        self.exp = exposition
+        self.findings: list[Finding] = []
+
+    def add(
+        self,
+        rule_id: str,
+        severity: str,
+        message: str,
+        line: int,
+        column: int = 1,
+        evidence: str = "",
+    ) -> None:
+        self.findings.append(
+            Finding(
+                rule_id,
+                severity,
+                message,
+                line,
+                column,
+                evidence,
+                self.exp.dialect,
+            )
+        )
+
+
+def decimal_of(token: str) -> Decimal | None:
+    """Convert a numeric token to Decimal; return None for NaN or garbage."""
+    special = SPECIAL_NUMBERS.get(token.lower())
+    if special in ("NaN",):
+        return None
+    if special in ("Infinity", "-Infinity"):
+        return Decimal(special)
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        return None
+
+
+def is_nan(token: str) -> bool:
+    """Return whether ``token`` represents NaN."""
+    return SPECIAL_NUMBERS.get(token.lower()) == "NaN"
+
+
+def is_nonnegative(token: str) -> bool:
+    """Return whether a finite token is greater than or equal to zero."""
+    value = decimal_of(token)
+    return value is not None and value >= 0
+
+
+def label_key(sample: Sample) -> tuple[tuple[str, str], ...]:
+    """Return a canonical label key; empty label values are absent per spec."""
+    return tuple(sorted((label.name, label.value) for label in sample.labels if label.value))
+
+
+def structure_rules(checker: _Checker) -> None:
+    """Check exposition-level and family metadata invariants."""
+    exp = checker.exp
+    if not exp.eof_present and exp.dialect in ("openmetrics-1.0", COMPOSITE_DIALECT):
+        checker.add(
+            "OMC001",
+            "error",
+            f"{exp.dialect} exposition must end with an EOF line",
+            max(1, len(exp.text.splitlines()) + 1),
+            1,
+            "# EOF",
+        )
+    for family in exp.families:
+        kinds = [meta.kind for meta in family.metadata]
+        if exp.dialect == "openmetrics-1.0" and "TYPE" not in kinds:
+            checker.add(
+                "OMC002",
+                "error",
+                f"metric family '{family.name}' has no TYPE descriptor",
+                family.first_line,
+            )
+        if exp.dialect == "openmetrics-1.0" and "HELP" not in kinds:
+            checker.add(
+                "OMC002",
+                "warning",
+                f"metric family '{family.name}' has no HELP descriptor",
+                family.first_line,
+            )
+        if exp.dialect == COMPOSITE_DIALECT and "HELP" not in kinds:
+            checker.add(
+                "OMC002",
+                "warning",
+                f"metric family '{family.name}' has no HELP descriptor",
+                family.first_line,
+            )
+        for kind in ("TYPE", "HELP", "UNIT"):
+            duplicates = [meta for meta in family.metadata if meta.kind == kind]
+            for meta in duplicates[1:]:
+                checker.add(
+                    "OMC003",
+                    "error",
+                    f"metric family '{family.name}' repeats #{kind}",
+                    meta.line,
+                    meta.column,
+                    meta.kind,
+                )
+        order = {"TYPE": 0, "UNIT": 1, "HELP": 2}
+        positions = [order[meta.kind] for meta in family.metadata if meta.kind in order]
+        if positions != sorted(positions):
+            checker.add(
+                "OMC004",
+                "warning",
+                f"descriptor order for '{family.name}' should be TYPE, UNIT, HELP",
+                family.first_line,
+            )
+    for family in exp.families:
+        for suffix in SUFFIXES:
+            if not family.name.endswith(suffix):
+                continue
+            base = family.name[: -len(suffix)]
+            base_family = next((item for item in exp.families if item.name == base), None)
+            if base_family is not None and suffix in TYPE_SUFFIXES.get(
+                base_family.metric_type, ()
+            ):
+                checker.add(
+                    "OMC029",
+                    "error",
+                    f"family '{family.name}' collides with suffix '{suffix}' "
+                    f"generated by family '{base}'",
+                    family.first_line,
+                )
+
+
+def sample_suffix(sample_name: str, family_name: str) -> str:
+    """Return the classic suffix of a sample relative to its family name."""
+    if sample_name.startswith(family_name) and len(sample_name) > len(family_name):
+        return sample_name[len(family_name) :]
+    return ""
+
+
+def identifier_rules(checker: _Checker) -> None:
+    """Check names, label contracts, suffix rules and family binding."""
+    exp = checker.exp
+    for meta in exp.metadata:
+        if meta.quoted_name and exp.dialect != COMPOSITE_DIALECT:
+            continue
+        if not meta.quoted_name and not METRIC_RE.fullmatch(meta.name):
+            checker.add(
+                "OMC006",
+                "error",
+                f"invalid metric name '{meta.name}' in #{meta.kind}",
+                meta.line,
+                meta.column,
+                meta.kind,
+            )
+    for sample in exp.samples:
+        if not sample.quoted_name and not METRIC_RE.fullmatch(sample.name):
+            checker.add(
+                "OMC006",
+                "error",
+                f"invalid sample name '{sample.name}'",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        family = family_of(sample, exp.families)
+        if family is not None:
+            bound = sample.name == family.name or (
+                exp.dialect != COMPOSITE_DIALECT
+                and sample_suffix(sample.name, family.name)
+                in TYPE_SUFFIXES.get(family.metric_type, ())
+            )
+            if not bound:
+                checker.add(
+                    "OMC007",
+                    "error",
+                    f"sample '{sample.name}' does not bind to metric family "
+                    f"'{family.name}' ({family.metric_type})",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+        if family is not None and family.metric_type == "counter":
+            suffix = sample_suffix(sample.name, family.name)
+            if suffix not in ("_total", "_created") and sample.name != family.name:
+                checker.add(
+                    "OMC012",
+                    "warning",
+                    f"counter sample '{sample.name}' has no '_total' suffix",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            if (
+                exp.dialect == COMPOSITE_DIALECT
+                and not family.name.endswith("_total")
+                and family.samples[0] is sample
+            ):
+                checker.add(
+                    "OMC012",
+                    "warning",
+                    f"counter family '{family.name}' SHOULD end in '_total'",
+                    family.first_line,
+                )
+        if sample.name.endswith("_created") and exp.dialect != COMPOSITE_DIALECT:
+            checker.add(
+                "OMC013",
+                "warning",
+                f"created series '{sample.name}' doubles exposed series cardinality "
+                "for classic ingestors",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        for label in sample.labels:
+            if not label.quoted and not LABEL_RE.fullmatch(label.name):
+                checker.add(
+                    "OMC006",
+                    "error",
+                    f"invalid label name '{label.name}'",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            if label.name.startswith("__"):
+                checker.add(
+                    "OMC011",
+                    "warning",
+                    f"reserved label '{label.name}' should not be exposed by an application",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+        for exemplar in sample.exemplars:
+            for label in exemplar.labels:
+                if not label.quoted and not LABEL_RE.fullmatch(label.name):
+                    checker.add(
+                        "OMC006",
+                        "error",
+                        f"invalid exemplar label name '{label.name}'",
+                        exemplar.line,
+                        exemplar.column,
+                        sample.raw,
+                    )
+    seen_order: list[str] = []
+    previous: str | None = None
+    for sample in exp.samples:
+        family = family_of(sample, exp.families)
+        if family is None:
+            continue
+        if family.name != previous:
+            if family.name in seen_order:
+                checker.add(
+                    "OMC023",
+                    "error",
+                    f"metric family '{family.name}' is interleaved with another family",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            else:
+                seen_order.append(family.name)
+            previous = family.name
+    for family in exp.families:
+        for meta in family.metadata:
+            if meta.kind != "UNIT" or not meta.value:
+                continue
+            unit = f"_{meta.value}"
+            valid = unit in family.name
+            if not valid:
+                checker.add(
+                    "OMC025",
+                    "error" if exp.dialect == "openmetrics-1.0" else "warning",
+                    f"UNIT '{meta.value}' is not a suffix or infix of '{family.name}'",
+                    meta.line,
+                    meta.column,
+                    meta.kind,
+                )
+
+
+def series_rules(checker: _Checker) -> None:
+    """Check duplicate series, timestamp order, exemplars and scalar values."""
+    exp = checker.exp
+    series: dict[tuple[str, tuple[tuple[str, str], ...]], Sample] = {}
+    last_timestamp: dict[tuple[str, tuple[tuple[str, str], ...]], Decimal] = {}
+    for sample in exp.samples:
+        key = (sample.name, label_key(sample))
+        if key in series:
+            checker.add(
+                "OMC008",
+                "error",
+                f"duplicate series '{sample.name}' with label set {dict(key[1])}",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        series[key] = sample
+        current = decimal_of(sample.timestamp) if sample.timestamp is not None else None
+        if current is not None and current.is_finite():
+            earlier = last_timestamp.get(key)
+            if earlier is not None and current <= earlier:
+                checker.add(
+                    "OMC015",
+                    "error",
+                    f"timestamp {sample.timestamp} is not greater than {earlier}",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            else:
+                last_timestamp[key] = current
+        if sample.start_timestamp is not None and current is not None:
+            start = decimal_of(sample.start_timestamp)
+            if start is not None and start > current:
+                checker.add(
+                    "OMC013",
+                    "error",
+                    f"start timestamp {sample.start_timestamp} is after sample "
+                    f"timestamp {sample.timestamp}",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+        family = family_of(sample, exp.families)
+        if family is not None and family.metric_type == "counter" and is_nan(sample.value):
+            checker.add(
+                "OMC026",
+                "error",
+                f"counter sample '{sample.name}' must not be NaN",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        if family is not None and family.metric_type == "info" and sample.value not in (
+            "1",
+            "1.0",
+        ):
+            checker.add(
+                "OMC024",
+                "error",
+                f"info sample '{sample.name}' must have value 1",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        if family is not None and family.metric_type == "stateset":
+            state = decimal_of(sample.value)
+            if state is None or state not in (Decimal(0), Decimal(1)):
+                checker.add(
+                    "OMC024",
+                    "error",
+                    f"stateset sample '{sample.name}' must be 0 or 1",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+        exemplar_rules(checker, sample)
+
+
+def exemplar_rules(checker: _Checker, sample: Sample) -> None:
+    """Check exemplar timestamps, budgets and label overlap."""
+    if not sample.exemplars:
+        return
+    exp = checker.exp
+    family = family_of(sample, exp.families)
+    sample_time = decimal_of(sample.timestamp) if sample.timestamp is not None else None
+    sample_labels = {(label.name, label.value) for label in sample.labels}
+    for exemplar in sample.exemplars:
+        if exp.dialect == COMPOSITE_DIALECT and exemplar.timestamp is None:
+            checker.add(
+                "OMC016",
+                "error",
+                "OpenMetrics 2.0 exemplars must carry a timestamp",
+                exemplar.line,
+                exemplar.column,
+                sample.raw,
+            )
+        exemplar_time = (
+            decimal_of(exemplar.timestamp) if exemplar.timestamp is not None else None
+        )
+        if exemplar_time is not None and sample_time is not None and exemplar_time > sample_time:
+            checker.add(
+                "OMC016",
+                "warning",
+                f"exemplar timestamp {exemplar.timestamp} is after sample timestamp "
+                f"{sample.timestamp}",
+                exemplar.line,
+                exemplar.column,
+                sample.raw,
+            )
+        if any((label.name, label.value) in sample_labels for label in exemplar.labels):
+            checker.add(
+                "OMC016",
+                "warning",
+                "exemplar label set repeats a label from the sample",
+                exemplar.line,
+                exemplar.column,
+                sample.raw,
+            )
+        if exp.dialect == "openmetrics-1.0":
+            budget = sum(len(label.name) + len(label.value) for label in exemplar.labels)
+            if budget > 128:
+                checker.add(
+                    "OMC017",
+                    "error",
+                    f"exemplar label payload is {budget} code points (limit 128)",
+                    exemplar.line,
+                    exemplar.column,
+                    sample.raw,
+                )
+        if family is not None and family.metric_type in ("gauge", "unknown"):
+            checker.add(
+                "OMC016",
+                "warning",
+                f"exemplars on {family.metric_type} family '{family.name}' "
+                "are not defined by the spec",
+                exemplar.line,
+                exemplar.column,
+                sample.raw,
+            )
+
+
+def _inf_threshold(entry: str) -> bool:
+    return entry.lower().lstrip("+") == "inf" and entry.startswith("+")
+
+
+def classic_bucket_rules(checker: _Checker, family: Family) -> None:
+    """Validate cumulative classic histograms and summaries."""
+    exp = checker.exp
+    groups: dict[tuple[tuple[str, str], ...], list[Sample]] = {}
+    excluded = (
+        "le"
+        if family.metric_type in ("histogram", "gaugehistogram")
+        else "quantile"
+        if family.metric_type == "summary"
+        else ""
+    )
+    for sample in family.samples:
+        labels = tuple(
+            sorted(
+                (item.name, item.value)
+                for item in sample.labels
+                if item.name != excluded
+            )
+        )
+        groups.setdefault(labels, []).append(sample)
+    for _labels, samples in groups.items():
+        if family.metric_type in ("histogram", "gaugehistogram"):
+            buckets = [
+                sample
+                for sample in samples
+                if sample.name.endswith("_bucket")
+                and any(label.name == "le" for label in sample.labels)
+            ]
+            parse_buckets: list[tuple[Decimal | None, Sample, str]] = []
+            for sample in buckets:
+                le = next(label.value for label in sample.labels if label.name == "le")
+                parse_buckets.append((decimal_of(le), sample, le))
+            if parse_buckets and not any(_inf_threshold(le) for _, _, le in parse_buckets):
+                checker.add(
+                    "OMC018",
+                    "error",
+                    "classic histogram has no +Inf bucket",
+                    parse_buckets[0][1].line,
+                    parse_buckets[0][1].column,
+                    parse_buckets[0][1].raw,
+                )
+            previous: Decimal | None = None
+            previous_sample: Sample | None = None
+            inf_value: Decimal | None = None
+            for threshold, sample, le in parse_buckets:
+                value = decimal_of(sample.value)
+                if value is None or value < 0:
+                    checker.add(
+                        "OMC018",
+                        "error",
+                        f"bucket 'le={le}' must be a non-negative finite number",
+                        sample.line,
+                        sample.column,
+                        sample.raw,
+                    )
+                if previous is not None and threshold is not None and threshold <= previous:
+                    checker.add(
+                        "OMC018",
+                        "error",
+                        f"bucket threshold '{le}' is not strictly increasing",
+                        sample.line,
+                        sample.column,
+                        sample.raw,
+                    )
+                if previous is not None and value is not None and previous_sample is not None:
+                    earlier = decimal_of(previous_sample.value)
+                    if earlier is not None and value < earlier:
+                        checker.add(
+                            "OMC018",
+                            "error",
+                            f"bucket 'le={le}' is not cumulative",
+                            sample.line,
+                            sample.column,
+                            sample.raw,
+                        )
+                if _inf_threshold(le):
+                    inf_value = value
+                if threshold is not None:
+                    previous = threshold
+                    previous_sample = sample
+            count_suffix = "_gcount" if family.metric_type == "gaugehistogram" else "_count"
+            sum_suffix = "_gsum" if family.metric_type == "gaugehistogram" else "_sum"
+            count_name = family.name + count_suffix
+            sum_name = family.name + sum_suffix
+            counts = [sample for sample in samples if sample.name == count_name]
+            sums = [sample for sample in samples if sample.name == sum_name]
+            if sums and not counts and exp.dialect == "openmetrics-1.0":
+                checker.add(
+                    "OMC018",
+                    "error",
+                    "a classic histogram with a sum must expose a matching count",
+                    sums[0].line,
+                    sums[0].column,
+                    sums[0].raw,
+                )
+            for count in counts:
+                count_value = decimal_of(count.value)
+                if count_value is None or count_value < 0:
+                    checker.add(
+                        "OMC018",
+                        "error",
+                        f"histogram count '{count.name}' must be non-negative and finite",
+                        count.line,
+                        count.column,
+                        count.raw,
+                    )
+                if (
+                    inf_value is not None
+                    and count_value is not None
+                    and inf_value != count_value
+                ):
+                    checker.add(
+                        "OMC018",
+                        "error",
+                        f"+Inf bucket {inf_value} does not equal count {count_value}",
+                        count.line,
+                        count.column,
+                        count.raw,
+                    )
+            for bucket in buckets:
+                if any(label.name == "le" and label.value == "NaN" for label in bucket.labels):
+                    checker.add(
+                        "OMC018",
+                        "error",
+                        "bucket threshold must not be NaN",
+                        bucket.line,
+                        bucket.column,
+                        bucket.raw,
+                    )
+        elif family.metric_type == "summary":
+            quantiles: list[tuple[Decimal | None, Sample]] = []
+            for sample in samples:
+                quantile = next(
+                    (label.value for label in sample.labels if label.name == "quantile"), None
+                )
+                if quantile is None:
+                    continue
+                value = decimal_of(quantile)
+                if value is None or not (Decimal(0) <= value <= Decimal(1)):
+                    checker.add(
+                        "OMC020",
+                        "error",
+                        f"quantile '{quantile}' is outside [0, 1]",
+                        sample.line,
+                        sample.column,
+                        sample.raw,
+                    )
+                quantiles.append((value, sample))
+            for (earlier, _first), (later, second) in zip(
+                quantiles, quantiles[1:], strict=False
+            ):
+                if earlier is not None and later is not None and later <= earlier:
+                    checker.add(
+                        "OMC020",
+                        "error",
+                        f"quantile '{second.raw.split('quantile=')[-1][:8]}' is not increasing",
+                        second.line,
+                        second.column,
+                        second.raw,
+                    )
+            for sample in samples:
+                if sample.name == family.name + "_count":
+                    value = decimal_of(sample.value)
+                    if value is None or value < 0:
+                        checker.add(
+                            "OMC020",
+                            "error",
+                            "summary count must be a non-negative finite number",
+                            sample.line,
+                            sample.column,
+                            sample.raw,
+                        )
+                if sample.name == family.name + "_sum" and is_nan(sample.value):
+                    checker.add(
+                        "OMC020",
+                        "error",
+                        "summary sum must not be NaN",
+                        sample.line,
+                        sample.column,
+                        sample.raw,
+                    )
+
+
+def composite_rules(checker: _Checker, family: Family, sample: Sample) -> None:
+    """Validate OpenMetrics 2.0 composite histogram and summary values."""
+    composite: Composite | None = sample.composite
+    if composite is None:
+        return
+    fields = composite.fields
+    count_token = str(fields.get("count", fields.get("gcount", "NaN")))
+    count = decimal_of(count_token)
+    if count is None or count < 0:
+        checker.add(
+            "OMC018" if composite.kind != "summary" else "OMC020",
+            "error",
+            f"{composite.kind} count must be non-negative and finite",
+            sample.line,
+            sample.column,
+            sample.raw,
+        )
+    sum_token = str(fields.get("sum", fields.get("gsum", "0")))
+    if composite.kind == "summary" and is_nan(sum_token):
+        checker.add(
+            "OMC020",
+            "error",
+            "summary sum must not be NaN",
+            sample.line,
+            sample.column,
+            sample.raw,
+        )
+    if composite.kind == "summary":
+        quantiles = fields.get("quantile", ())
+        if isinstance(quantiles, tuple):
+            previous: Decimal | None = None
+            for raw_quantile, _raw_value in quantiles:
+                value = decimal_of(raw_quantile)
+                if value is None or not (Decimal(0) <= value <= Decimal(1)):
+                    checker.add(
+                        "OMC020",
+                        "error",
+                        f"quantile '{raw_quantile}' is outside [0, 1]",
+                        sample.line,
+                        sample.column,
+                        sample.raw,
+                    )
+                if previous is not None and value is not None and value <= previous:
+                    checker.add(
+                        "OMC020",
+                        "error",
+                        f"quantile '{raw_quantile}' is not strictly increasing",
+                        sample.line,
+                        sample.column,
+                        sample.raw,
+                    )
+                if value is not None:
+                    previous = value
+        return
+    buckets = fields.get("bucket", ())
+    if isinstance(buckets, tuple) and buckets:
+        previous: Decimal | None = None
+        inf_value: Decimal | None = None
+        for raw_threshold, raw_value in buckets:
+            threshold = decimal_of(raw_threshold)
+            value = decimal_of(raw_value)
+            if value is None or value < 0:
+                checker.add(
+                    "OMC018",
+                    "error",
+                    f"bucket threshold '{raw_threshold}' has an invalid count",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            if previous is not None and threshold is not None and threshold <= previous:
+                checker.add(
+                    "OMC018",
+                    "error",
+                    f"bucket threshold '{raw_threshold}' is not strictly increasing",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            if _inf_threshold(raw_threshold):
+                inf_value = value
+            if threshold is not None:
+                previous = threshold
+        if inf_value is None:
+            checker.add(
+                "OMC018",
+                "error",
+                "composite histogram has no +Inf bucket",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        elif count is not None and inf_value != count:
+            checker.add(
+                "OMC018",
+                "error",
+                f"+Inf bucket {inf_value} does not equal count {count}",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+    schema = str(fields.get("schema", "0"))
+    schema_value = decimal_of(schema)
+    if schema_value is not None and not (Decimal(-4) <= schema_value <= Decimal(8)):
+        checker.add(
+            "OMC019",
+            "error",
+            f"native histogram schema {schema} is outside [-4, 8]",
+            sample.line,
+            sample.column,
+            sample.raw,
+        )
+    zero_threshold = str(fields.get("zero_threshold", "0"))
+    if not is_nonnegative(zero_threshold):
+        checker.add(
+            "OMC019",
+            "error",
+            f"native histogram zero_threshold {zero_threshold} is invalid",
+            sample.line,
+            sample.column,
+            sample.raw,
+        )
+    has_native = any(key in fields for key in ("positive_spans", "negative_spans"))
+    if has_native and buckets:
+        checker.add(
+            "OMC019",
+            "warning",
+            "classic and native buckets are exposed for the same histogram sample",
+            sample.line,
+            sample.column,
+            sample.raw,
+        )
+    native_total = Decimal(0)
+    for sign in ("positive", "negative"):
+        spans = fields.get(f"{sign}_spans", ())
+        bucket_values = fields.get(f"{sign}_buckets", ())
+        if not isinstance(spans, tuple) or not isinstance(bucket_values, tuple):
+            continue
+        if bool(spans) != bool(bucket_values):
+            checker.add(
+                "OMC019",
+                "error",
+                f"{sign} spans and buckets must be present together",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+            continue
+        expected = 0
+        previous_offset: int | None = None
+        for raw_offset, raw_length in spans:
+            offset = decimal_of(raw_offset)
+            length = decimal_of(raw_length)
+            if offset is None or length is None or length < 0:
+                checker.add(
+                    "OMC019",
+                    "error",
+                    f"invalid {sign} span '{raw_offset}:{raw_length}'",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+                continue
+            if previous_offset is not None and offset < previous_offset:
+                checker.add(
+                    "OMC019",
+                    "error",
+                    f"{sign} span offset {offset} decreases from {previous_offset}",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            previous_offset = int(offset)
+            expected += int(length)
+        if expected != len(bucket_values):
+            checker.add(
+                "OMC019",
+                "error",
+                f"{sign} spans describe {expected} buckets but {len(bucket_values)} "
+                "bucket deltas were exposed",
+                sample.line,
+                sample.column,
+                sample.raw,
+            )
+        for raw_delta, unused in bucket_values:
+            delta = decimal_of(raw_delta)
+            if delta is None:
+                checker.add(
+                    "OMC019",
+                    "error",
+                    f"invalid {sign} bucket delta '{raw_delta}'",
+                    sample.line,
+                    sample.column,
+                    sample.raw,
+                )
+            else:
+                native_total += delta
+            _ = unused
+    if count is not None and has_native and native_total > count:
+        checker.add(
+            "OMC019",
+            "error",
+            f"native bucket total {native_total} exceeds histogram count {count}",
+            sample.line,
+            sample.column,
+            sample.raw,
+        )
+
+
+def distribution_rules(checker: _Checker) -> None:
+    """Route histogram, gauge-histogram and summary families to validators."""
+    for family in checker.exp.families:
+        if family.metric_type in ("histogram", "gaugehistogram", "summary"):
+            classic_bucket_rules(checker, family)
+        for sample in family.samples:
+            if sample.composite is not None:
+                composite_rules(checker, family, sample)
+
+
+def analyze(exposition: Exposition) -> list[Finding]:
+    """Run every deterministic rule and return all findings sorted by location."""
+    checker = _Checker(exposition)
+    structure_rules(checker)
+    identifier_rules(checker)
+    series_rules(checker)
+    distribution_rules(checker)
+    return sorted(
+        checker.findings + exposition.findings,
+        key=Finding.sort_key,
+    )

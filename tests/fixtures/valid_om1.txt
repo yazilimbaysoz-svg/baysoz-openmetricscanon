@@ -1,0 +1,8 @@
+# TYPE acme_requests_seconds counter
+# UNIT acme_requests_seconds seconds
+# HELP acme_requests_seconds Total requests served — Baysöz Labs <baysozlabs@proton.me>
+acme_requests_seconds_total{job="api",region="eu"} 42 1700000000 # {trace_id="9b2f"} 0.4 1700000000
+# TYPE acme_queue_depth gauge
+# HELP acme_queue_depth Current queue depth — Baysöz Labs <baysozlabs@proton.me>
+acme_queue_depth{queue="ingest"} 7 1700000000
+# EOF

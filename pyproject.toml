@@ -1,0 +1,60 @@
+# Baysöz Labs <baysozlabs@proton.me> — Baysöz OpenMetrics Canon
+# Offline OpenMetrics / Prometheus text-exposition conformance oracle.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baysoz-openmetricscanon"
+version = "1.0.0"
+description = "Offline OpenMetrics 1.0/2.0 text-exposition conformance oracle with dual-dialect differential and deterministic SARIF CI gates — Baysöz Labs <baysozlabs@proton.me>"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"
+authors = [
+  { name = "Baysöz Labs", email = "baysozlabs@proton.me" },
+]
+maintainers = [
+  { name = "Baysöz Labs", email = "baysozlabs@proton.me" },
+]
+keywords = [
+  "observability",
+  "openmetrics",
+  "prometheus",
+  "conformance",
+  "sarif",
+  "systems-observability",
+  "baysöz-labs",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/yazilimbaysoz-svg/baysoz-openmetricscanon"
+Issues = "https://github.com/yazilimbaysoz-svg/baysoz-openmetricscanon/issues"
+Organization = "https://github.com/yazilimbaysoz-svg"
+
+[project.scripts]
+baysoz-openmetricscanon = "openmetricscanon.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "S", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
